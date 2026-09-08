@@ -24,6 +24,8 @@ def truncate_text(text, max_length=500):
     return text
 
 def validate_linkedin_url(url):
+    if not url:
+        return False
     return "linkedin.com/in/" in url
 
 def extract_post_texts(posts):
