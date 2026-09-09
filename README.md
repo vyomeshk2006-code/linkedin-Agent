@@ -22,8 +22,8 @@ This isn't a static profile scorer — it's a conversational AI agent that scrap
 - **Python**
 - **Claude API (Anthropic)** — powers all analysis, reasoning, and conversation
 - **Apify** — scrapes public LinkedIn profile and post data
-- * Streamlit — web interface and deployment
-- * pytest — 23 test cases covering URL validation, session memory, and agent functions
+- **Streamlit** — web interface and deployment
+- **pytest** — 23 test cases covering URL validation, session memory, and agent functions
 
 ## How it works
 
@@ -32,7 +32,7 @@ This isn't a static profile scorer — it's a conversational AI agent that scrap
 3. Claude analyzes the real scraped data — not assumptions — to produce specific, grounded feedback
 4. Every feature after the initial profile scan reuses that same data, so scraping only happens once per session
 
-Testing
+## Testing
 
 The project includes a pytest suite with 23 test cases covering URL validation, session memory, conversation history, and all five agent features. Claude and Apify calls are mocked during testing so no API credits are used.
 
