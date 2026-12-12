@@ -15,7 +15,7 @@ This isn't a static profile scorer — it's a conversational AI agent that scrap
 - **Draft LinkedIn Post** — Turns a project or achievement into a well-written post
 - **Career Discovery** — A guided conversation for users who aren't sure what career path to pursue
 - **Follow-up questions** — Every feature supports a back-and-forth conversation, not just a one-shot response
-- **Persistent memory** — Remembers your profile and conversation history across the session
+- **Persistent memory** — Reopens your saved profile, results, and conversations with a recovery code
 
 ## Tech stack
 
@@ -23,23 +23,31 @@ This isn't a static profile scorer — it's a conversational AI agent that scrap
 - **Claude API (Anthropic)** — powers all analysis, reasoning, and conversation
 - **Apify** — scrapes public LinkedIn profile and post data
 - **Streamlit** — web interface and deployment
-- **pytest** — 23 test cases covering URL validation, session memory, and agent functions
+- **pytest** — Unit and Streamlit integration tests
 
 ## How it works
 
-1. User enters their own Anthropic and Apify API keys (never stored — only used for that session)
-2. The agent scrapes the user's LinkedIn profile and recent posts
-3. Claude analyzes the real scraped data — not assumptions — to produce specific, grounded feedback
-4. Every feature after the initial profile scan reuses that same data, so scraping only happens once per session
+1. Enter your name and LinkedIn profile URL. The first time you continue, save the recovery code somewhere private and enter your career goal and target market.
+2. Enter your Anthropic and Apify API keys to analyze your LinkedIn profile and recent posts.
+3. Follow-up questions give Claude excerpts from your profile, your saved analysis, the current feature result, and recent turns from that feature.
+4. In a new browser session, use the same LinkedIn URL and your recovery code to open your saved work. You can generate answers with only an Anthropic key. Use **Refresh LinkedIn Profile** with an Apify key when you want to fetch updated information.
+
+## Saved memory
+
+`memory/user_sessions.json` is a file on the server. Each new record uses a hash of the normalized LinkedIn profile URL and stores the URL, name, career goal, market, scraped profile and posts, latest result for each generated feature, conversation history, discovery status, timestamps, and a hash of the recovery code. The API keys and the recovery code itself stay out of the JSON. The app removes known session credentials if they appear in saved text. The recovery code grants access to the record. Keep it private, because the app has no account sign-in or code reset.
+
+A local installation keeps the file across browser sessions and application restarts for as long as the file remains in the same working directory. The app has no expiration timer. Streamlit Community Cloud can discard local files, so saved memory on the hosted demo is temporary. [Streamlit storage documentation](https://docs.streamlit.io/develop/concepts/connections/connecting-to-data#basic-usage)
+
+If you have a name-based record from an earlier version, run `python main.py` from the same working directory before creating the new record. Enter the original name and LinkedIn URL, leave the recovery code blank, and confirm the import only after verifying the old record belongs to you. The CLI copies the matching profile and history into a protected record and shows the recovery code. It leaves the old record on disk.
 
 ## Testing
 
-The project includes a pytest suite with 23 test cases covering URL validation, session memory, conversation history, and all five agent features. Claude and Apify calls are mocked during testing so no API credits are used.
+Install pytest in the project's virtual environment and run the full suite. The tests mock Claude and Apify, so they use no API credits.
 
-Writing the tests caught a real bug: passing None to validate_linkedin_url was throwing a TypeError instead of returning False. The function had no null check. One line fixed it, but without the test it would have crashed silently in production.
-
-Run the tests:
-pytest test_agent.py -v
+```bash
+python -m pip install pytest
+python -m pytest -q
+```
 
 ## Running it locally
 
@@ -72,7 +80,7 @@ streamlit run streamlit_app.py
 
 ## Why bring-your-own-API-keys?
 
-The deployed app doesn't use any developer keys — every visitor enters their own Anthropic and Apify API keys directly in the sidebar. Keys are held only in that browser session and are never stored, logged, or sent anywhere else. This keeps the tool free to run and puts usage entirely in the user's control.
+The web app passes the sidebar keys directly to their respective providers for the current request. An Anthropic key is required for generated answers, and an Apify key is required when analyzing or refreshing the profile.
 
 ## Project structure
 

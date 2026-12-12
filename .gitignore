@@ -11,7 +11,7 @@ dist/
 build/
 
 # Project specific
-memory/user_sessions.json
+memory/
 
 # VS Code
 .vscode/

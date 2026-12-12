@@ -2,13 +2,13 @@ from tools.claude_client import ask_claude
 from tools.apify_scraper import scrape_linkedin_profile, scrape_linkedin_posts
 from utils.helpers import format_profile_for_claude, print_section
 
-def analyze_profile(linkedin_url, user_goals, location):
+def analyze_profile(linkedin_url, user_goals, location, *, api_key=None, apify_key=None):
 
     print_section("Scraping LinkedIn Profile")
     print("Fetching profile data, please wait...")
 
     try:
-        profile_data = scrape_linkedin_profile(linkedin_url)
+        profile_data = scrape_linkedin_profile(linkedin_url, apify_key=apify_key)
     except Exception as e:
         return None, f"⚠️ Failed to scrape LinkedIn profile.\n\n**Reason:** {str(e)}"
 
@@ -16,7 +16,7 @@ def analyze_profile(linkedin_url, user_goals, location):
         return None, "Failed to scrape LinkedIn profile. Apify did not return any data — please check your Apify account or try again later."
 
     print("Fetching your posts, please wait...")
-    posts_data = scrape_linkedin_posts(linkedin_url)
+    posts_data = scrape_linkedin_posts(linkedin_url, apify_key=apify_key)
     profile_data["posts"] = posts_data if posts_data else []
 
     formatted_profile = format_profile_for_claude(profile_data)
@@ -84,6 +84,6 @@ def analyze_profile(linkedin_url, user_goals, location):
     No generic advice. Every recommendation must be tailored to their specific profile and target role."""
 
     print_section("Analyzing Your Profile")
-    response = ask_claude(prompt, system_prompt=system_prompt)
+    response = ask_claude(prompt, system_prompt=system_prompt, api_key=api_key)
 
     return profile_data, response

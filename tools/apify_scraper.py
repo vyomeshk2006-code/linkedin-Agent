@@ -7,7 +7,8 @@ load_dotenv()
 
 def scrape_linkedin_profile(linkedin_url, apify_key=None):
     key = apify_key or os.getenv("APIFY_API_KEY")
-    url = f"https://api.apify.com/v2/acts/anchor~linkedin-profile-enrichment/runs?token={key}"
+    headers = {"Authorization": f"Bearer {key}"}
+    url = "https://api.apify.com/v2/acts/anchor~linkedin-profile-enrichment/runs"
 
     payload = {
         "startUrls": [
@@ -19,9 +20,9 @@ def scrape_linkedin_profile(linkedin_url, apify_key=None):
     }
 
     try:
-        response = requests.post(url, json=payload, timeout=30)
-    except requests.exceptions.RequestException as e:
-        raise Exception(f"Could not reach Apify — network error: {str(e)}")
+        response = requests.post(url, json=payload, headers=headers, timeout=30)
+    except requests.exceptions.RequestException:
+        raise Exception("Could not reach Apify. Check your network connection and try again.") from None
 
     try:
         run_data = response.json()
@@ -32,18 +33,20 @@ def scrape_linkedin_profile(linkedin_url, apify_key=None):
         error_message = "Unknown error"
         if isinstance(run_data, dict):
             error_message = run_data.get("error", {}).get("message", "Unknown error")
+        if key:
+            error_message = error_message.replace(key, "[redacted]")
         raise Exception(f"Apify scraping failed: {error_message}. Please check your Apify account status (usage limits, billing) or try again later.")
 
     run_id = run_data["data"].get("id")
     if not run_id:
         raise Exception("Apify did not return a valid run ID. Please check your Apify account status or try again later.")
 
-    dataset_url = f"https://api.apify.com/v2/actor-runs/{run_id}/dataset/items?token={key}"
+    dataset_url = f"https://api.apify.com/v2/actor-runs/{run_id}/dataset/items"
 
     for _ in range(20):
         time.sleep(15)
         try:
-            result = requests.get(dataset_url, timeout=30)
+            result = requests.get(dataset_url, headers=headers, timeout=30)
             items = result.json()
         except (requests.exceptions.RequestException, ValueError):
             continue
@@ -55,7 +58,8 @@ def scrape_linkedin_profile(linkedin_url, apify_key=None):
 
 def scrape_linkedin_posts(linkedin_url, apify_key=None):
     key = apify_key or os.getenv("APIFY_API_KEY")
-    url = f"https://api.apify.com/v2/acts/harvestapi~linkedin-profile-posts/runs?token={key}"
+    headers = {"Authorization": f"Bearer {key}"}
+    url = "https://api.apify.com/v2/acts/harvestapi~linkedin-profile-posts/runs"
 
     payload = {
         "targetUrls": [linkedin_url],
@@ -67,7 +71,7 @@ def scrape_linkedin_posts(linkedin_url, apify_key=None):
     }
 
     try:
-        response = requests.post(url, json=payload, timeout=30)
+        response = requests.post(url, json=payload, headers=headers, timeout=30)
     except requests.exceptions.RequestException:
         return []
 
@@ -83,12 +87,12 @@ def scrape_linkedin_posts(linkedin_url, apify_key=None):
     if not run_id:
         return []
 
-    dataset_url = f"https://api.apify.com/v2/actor-runs/{run_id}/dataset/items?token={key}"
+    dataset_url = f"https://api.apify.com/v2/actor-runs/{run_id}/dataset/items"
 
     for _ in range(20):
         time.sleep(10)
         try:
-            result = requests.get(dataset_url, timeout=30)
+            result = requests.get(dataset_url, headers=headers, timeout=30)
             items = result.json()
         except (requests.exceptions.RequestException, ValueError):
             continue

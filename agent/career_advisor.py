@@ -1,7 +1,7 @@
 from tools.claude_client import ask_claude
 from utils.helpers import print_section
 
-def start_career_discovery(conversation_history=None):
+def start_career_discovery(conversation_history=None, *, api_key=None):
     
     system_prompt = """You are a career counselor and mentor specializing in tech careers.
     You help people discover which tech career path suits them best through thoughtful questions.
@@ -23,12 +23,12 @@ def start_career_discovery(conversation_history=None):
     After 5-6 questions recommend 2-3 specific career paths with explanation of why each fits them."""
     
     print_section("Career Discovery Mode")
-    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history)
+    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history, api_key=api_key)
     
     return response
 
 
-def process_career_answer(user_answer, conversation_history):
+def process_career_answer(user_answer, conversation_history, *, api_key=None):
     
     system_prompt = """You are a career counselor specializing in tech careers.
     You are in the middle of a career discovery conversation.
@@ -47,6 +47,6 @@ def process_career_answer(user_answer, conversation_history):
     Based on the full conversation history and this answer, continue the career discovery.
     Remember — one question at a time if still gathering info, or full recommendations if ready."""
     
-    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history)
+    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history, api_key=api_key)
     
     return response

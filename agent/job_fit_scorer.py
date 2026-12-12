@@ -2,7 +2,7 @@ from datetime import date
 from tools.claude_client import ask_claude
 from utils.helpers import print_section, extract_post_texts
 
-def score_job_fit(profile_data, job_description, user_goals, location, conversation_history=None):
+def score_job_fit(profile_data, job_description, user_goals, location, conversation_history=None, *, api_key=None):
     
     today = date.today().strftime("%B %d, %Y")
     clean_posts = extract_post_texts(profile_data.get('posts', []))
@@ -64,6 +64,6 @@ def score_job_fit(profile_data, job_description, user_goals, location, conversat
     Do not skip the required first section under any circumstances."""
     
     print_section("Scoring Job Fit")
-    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history)
+    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history, api_key=api_key)
     
     return response
