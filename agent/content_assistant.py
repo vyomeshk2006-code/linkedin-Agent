@@ -1,7 +1,7 @@
 from tools.claude_client import ask_claude
 from utils.helpers import print_section
 
-def draft_linkedin_post(user_profile_data, achievement, post_type, conversation_history=None, *, api_key=None):
+def draft_linkedin_post(user_profile_data, achievement, post_type, conversation_history=None):
     
     system_prompt = """You are an expert LinkedIn content creator and personal branding specialist.
     You write engaging, authentic LinkedIn posts that get high engagement and build professional credibility.
@@ -40,6 +40,6 @@ def draft_linkedin_post(user_profile_data, achievement, post_type, conversation_
     - learning: Focus on the insight, how it changed your thinking, practical takeaway"""
     
     print_section("Drafting Your LinkedIn Post")
-    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history, api_key=api_key)
+    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history)
     
     return response

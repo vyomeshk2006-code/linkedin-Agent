@@ -2,7 +2,7 @@ from datetime import date
 from tools.claude_client import ask_claude
 from utils.helpers import print_section
 
-def find_internships(profile_data, user_goals, location, conversation_history=None, *, api_key=None):
+def find_internships(profile_data, user_goals, location, conversation_history=None):
     
     today = date.today().strftime("%B %d, %Y")
     
@@ -80,6 +80,6 @@ def find_internships(profile_data, user_goals, location, conversation_history=No
     All timeline calculations must be based on today's actual date given above — double check your math."""
     
     print_section("Finding Internship Opportunities")
-    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history, api_key=api_key)
+    response = ask_claude(prompt, system_prompt=system_prompt, conversation_history=conversation_history)
     
     return response
