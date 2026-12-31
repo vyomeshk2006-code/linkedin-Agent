@@ -29,11 +29,11 @@ def add_message(user_id, conversation_id, role, content):
 
     return result[0]
 
-def get_conversation_history(user_id, conversation_id, include_timestamps=False):
+def get_conversation_history(user_id, conversation_id, include_timestamps=False, limit=None):
 
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("""
+            sql = """
                 SELECT messages.role,
                        messages.content,
                        messages.created_at
@@ -43,10 +43,13 @@ def get_conversation_history(user_id, conversation_id, include_timestamps=False)
                    conversations.conversation_id
                 WHERE conversations.user_id = %s
                 AND conversations.conversation_id = %s
-                ORDER BY messages.message_id ASC;
-            """, (user_id, conversation_id))
-
-            result = cur.fetchall()
+            """
+            if limit is None:
+                cur.execute(sql + " ORDER BY messages.message_id ASC", (user_id, conversation_id))
+                result = cur.fetchall()
+            else:
+                cur.execute(sql + " ORDER BY messages.message_id DESC LIMIT %s", (user_id, conversation_id, limit))
+                result = list(reversed(cur.fetchall()))
 
     if include_timestamps:
         return result

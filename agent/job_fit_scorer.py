@@ -11,7 +11,8 @@ def score_job_fit(profile_data, job_description, user_goals, location, conversat
     timezone = context.get("timezone", "Not specified")
     upcoming_events = context.get("upcoming_events", [])
 
-    clean_posts = extract_post_texts(profile_data.get('posts', []))
+    clean_posts = extract_post_texts(profile_data.get("posts", []))
+    profile_without_posts = {k: v for k, v in profile_data.items() if k != "posts"}
     
     system_prompt = get_system_prompt("job_fit")
     
@@ -23,10 +24,10 @@ def score_job_fit(profile_data, job_description, user_goals, location, conversat
     Recorded Upcoming Career Events:
     {upcoming_events}
     Target Role: {user_goals}
-    sTarget Market: {location}
+    Target Market: {location}
 
     Candidate Profile:
-    {profile_data}
+    {profile_without_posts}
 
     Technical Work and LinkedIn Posts:
     {clean_posts}

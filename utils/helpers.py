@@ -1,4 +1,5 @@
 import json
+from utils.validation import normalize_linkedin_url
 from datetime import datetime
 
 def format_profile_for_claude(profile_data):
@@ -24,9 +25,11 @@ def truncate_text(text, max_length=500):
     return text
 
 def validate_linkedin_url(url):
-    if not url:
+    try:
+        normalize_linkedin_url(url)
+        return True
+    except ValueError:
         return False
-    return "linkedin.com/in/" in url
 
 def extract_post_texts(posts):
     if not posts:
