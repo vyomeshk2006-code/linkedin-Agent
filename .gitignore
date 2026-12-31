@@ -1,17 +1,73 @@
-# Python
-venv/
+# Environment variables
 .env
+.env.*
+!.env.example
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
-.Python
-*.egg-info/
-dist/
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Credentials and authentication files
+credentials.json
+client_secret*.json
+token.json
+*.pem
+*.key
+
+# Logs
+logs/
+*.log
+
+# Local database files and backups
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.backup
+
+# Local user memory and conversation data
+memory/*.json
+memory/*.jsonl
+memory/*.txt
+
+# Python build files
 build/
+dist/
+*.egg-info/
 
-# Project specific
-memory/user_sessions.json
-
-# VS Code
+# VS Code and IDE configuration
 .vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Frontend dependencies
+node_modules/
+
+# Frontend build files
+frontend/dist/
+frontend/build/
+
+# Deployment configuration
+.vercel/
+
+# Temporary manual testing scripts
+/check_*.py
+/practice_api.py
+/test_conversation.py
+/test_profile.py
