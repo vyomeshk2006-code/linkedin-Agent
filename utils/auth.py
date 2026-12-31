@@ -4,12 +4,15 @@ from utils.account_token_manager import consume_account_token, lock_token_user
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
+import secrets
 from utils.session_manager import create_session
 
 ph = PasswordHasher()
 
 def hash_password(password):
     return ph.hash(password)
+
+DUMMY_HASH = hash_password(secrets.token_urlsafe(32))
 
 def verify_password(password, password_hash):
     try:
@@ -37,42 +40,40 @@ def register_user(full_name, username, email, password):
     except UniqueViolation:
         return None
 
-def login_user(username, password):
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""SELECT user_id, password_hash 
-            FROM users
-            WHERE username = %s;
-            """,(username,))
-            
-            result=cur.fetchone()
-
-    if result is None:
-        return None
-    else:
-        user_id, password_hash= result
-        if verify_password(password, password_hash):
-            return user_id
-        else:
-            return None
-
 def authenticate_session(username, password):
-    # Serialize credential validation and session insertion with password reset.
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT user_id, password_hash FROM users WHERE username = %s FOR UPDATE", (username,))
+            # An exact match wins if an older database holds names differing only by case.
+            cur.execute("""
+                SELECT user_id, password_hash FROM users
+                WHERE lower(username) = lower(%s)
+                ORDER BY (username = %s) DESC, user_id LIMIT 1
+            """, (username, username))
             row = cur.fetchone()
-            if row is None or not verify_password(password, row[1]):
+
+    # Always verify a hash, so response time does not reveal whether the username exists.
+    valid = verify_password(password, row[1] if row else DUMMY_HASH)
+    if row is None or not valid:
+        return None
+
+    # Recheck under a lock, so a concurrent password reset cannot leave a session behind.
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT password_hash FROM users WHERE user_id = %s FOR UPDATE", (row[0],))
+            current = cur.fetchone()
+            if current is None or current[0] != row[1]:
                 return None
             return row[0], create_session(row[0], cur=cur)
 
 
-def verify_email(token):
+def verify_email(token, expected_user_id=None):
+    """expected_user_id stops a link from activating an account its reader did not create."""
 
     with get_connection() as conn:
         with conn.cursor() as cur:
 
-            if lock_token_user(cur, token, "email_verification") is None:
+            token_user = lock_token_user(cur, token, "email_verification")
+            if token_user is None or expected_user_id not in (None, token_user):
                 return False
             user_id = consume_account_token(
                 cur, token, "email_verification"
@@ -113,7 +114,9 @@ def reset_password(token, new_password):
 
             cur.execute("""
                 UPDATE users
-                SET password_hash = %s
+                SET password_hash = %s,
+                    -- The reset link was sent to this address, which proves ownership.
+                    email_verified = TRUE
                 WHERE user_id = %s;
             """, (password_hash, user_id))
 

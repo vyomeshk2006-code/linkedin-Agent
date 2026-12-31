@@ -9,6 +9,9 @@ CREATE TABLE users (
     email_verified boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+-- Usernames and emails are unique regardless of letter case.
+CREATE UNIQUE INDEX idx_users_username_lower ON users (lower(username));
+CREATE UNIQUE INDEX idx_users_email_lower ON users (lower(email));
 CREATE TABLE user_profiles (
     user_id bigint PRIMARY KEY REFERENCES users ON DELETE CASCADE,
     linkedin_url text,

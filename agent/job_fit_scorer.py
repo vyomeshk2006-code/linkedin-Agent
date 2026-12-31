@@ -23,8 +23,8 @@ def score_job_fit(profile_data, job_description, user_goals, location, conversat
     
     Recorded Upcoming Career Events:
     {upcoming_events}
-    Target Role: {user_goals}
-    Target Market: {location}
+    Target Role: {user_goals or "Not specified"}
+    Target Market: {location or "Not specified"}
 
     Candidate Profile:
     {profile_without_posts}

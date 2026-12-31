@@ -14,6 +14,10 @@ def create_session(user_id, cur=None):
 
     def insert(cursor):
         cursor.execute("""
+            DELETE FROM user_sessions
+            WHERE user_id = %s AND expires_at <= CURRENT_TIMESTAMP;
+        """, (user_id,))
+        cursor.execute("""
             INSERT INTO user_sessions (user_id, token_hash, expires_at)
             VALUES (%s, %s, %s);
         """, (user_id, token_hash, expires_at))

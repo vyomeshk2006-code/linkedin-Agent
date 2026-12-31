@@ -10,24 +10,31 @@ from fastapi import (
 
 from fastapi.middleware.cors import CORSMiddleware
 
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
-from pydantic import BaseModel, EmailStr, Field, field_validator, StringConstraints
-from datetime import date
+from pydantic import BaseModel, EmailStr, Field, field_validator, AfterValidator, StringConstraints
 from typing import Literal, Annotated
 import os
 import logging
 import psycopg
+import json
+import math
+import threading
+import time
+from contextlib import asynccontextmanager
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from utils.errors import UpstreamError, ConfigurationError, ConflictError
-from utils.validation import normalize_linkedin_url, validate_timezone
+from limits import parse as parse_limit
+from utils.database import close_pool
+from utils.errors import UpstreamError, ConfigurationError, ConflictError, InputRequiredError
+from utils.validation import normalize_linkedin_url, reject_nul, validate_timezone
 from agent.event_extractor import CareerEvent
 
 from utils.profile_manager import (
     get_user_profile,
-    save_user_profile
+    update_user_profile
 )
 
 from utils.session_manager import (
@@ -43,12 +50,12 @@ from agent.conversation_service import (
     start_linkedin_post,
     begin_career_discovery,
     handle_followup,
-    suggest_career_event,
+    suggest_career_events,
     confirm_career_event
 )
 
 from utils.event_manager import (
-    get_upcoming_events,
+    get_events,
     update_event_status
 )
 
@@ -77,18 +84,38 @@ from utils.message_manager import get_conversation_history
 # APPLICATION SETUP
 # --------------------------------------------------
 
-app = FastAPI(title="Linkedin Career Agent")
+@asynccontextmanager
+async def lifespan(app):
+    yield
+    close_pool()
+
+
+app = FastAPI(title="Linkedin Career Agent", lifespan=lifespan)
 logger = logging.getLogger(__name__)
-origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
+origins = [origin.strip().rstrip("/") for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
 cookie_secure = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
 cookie_samesite = os.getenv("SESSION_COOKIE_SAMESITE", "lax").lower()
 if "*" in origins or cookie_samesite not in ("lax", "strict", "none") or (cookie_samesite == "none" and not cookie_secure):
     raise ConfigurationError("Invalid CORS or cookie configuration")
+if not cookie_secure and any(origin.startswith("https://") for origin in origins):
+    logger.warning("SESSION_COOKIE_SECURE is off although an HTTPS frontend is configured")
 
 
 @app.exception_handler(UpstreamError)
 def upstream_error(request, exc):
     return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+@app.exception_handler(InputRequiredError)
+def input_required(request, exc):
+    return JSONResponse(status_code=400, content={"detail": str(exc), "code": exc.code})
+
+
+@app.exception_handler(RequestValidationError)
+def invalid_request(request, exc):
+    # Leave out the submitted values: they can contain passwords or text that cannot be encoded.
+    errors = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+    return Response(json.dumps({"detail": errors}), status_code=422, media_type="application/json")
 
 
 @app.exception_handler(ConflictError)
@@ -120,9 +147,9 @@ def deliver_account_email(operation, argument):
         logger.error("Account email delivery failed: %s", type(exc).__name__)
 
 
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=50)]
-Message = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100), AfterValidator(reject_nul)]
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=50), AfterValidator(reject_nul)]
+Message = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000), AfterValidator(reject_nul)]
 
 
 
@@ -135,7 +162,8 @@ app.add_middleware(
     allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH"],
-    allow_headers=["Content-Type"]
+    allow_headers=["Content-Type"],
+    expose_headers=["Retry-After"]
 )
 
 
@@ -151,10 +179,22 @@ limiter = Limiter(
 
 app.state.limiter = limiter
 
-app.add_exception_handler(
-    RateLimitExceeded,
-    _rate_limit_exceeded_handler
-)
+# slowapi charges stacked limits from the bottom decorator up and stops at the first
+# failure, so the shorter limit goes below the shared daily one.
+
+def too_many_requests(limit, *key):
+    reset_time = limiter.limiter.get_window_stats(limit, *key).reset_time
+    return JSONResponse(
+        status_code=429,
+        content={"detail": "Too many requests. Please try again later."},
+        headers={"Retry-After": str(max(1, math.ceil(reset_time - time.time())))}
+    )
+
+
+@app.exception_handler(RateLimitExceeded)
+def rate_limit_exceeded(request, exc):
+    limit, key = request.state.view_rate_limit
+    return too_many_requests(limit, *key)
 
 
 def get_user_rate_limit_key(request: Request):
@@ -218,23 +258,29 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-def login_data(request: Request, data: LoginRequest):
-    request.state.login_account = data.username.casefold()
-    return data
-
-
-def login_account_key(request: Request):
-    return "login:" + request.state.login_account
+# Only failed logins count. The strict limit is per account and address, so one attacker
+# cannot lock the owner out; the account-wide limit slows guessing from many addresses.
+FAILED_PER_ADDRESS = parse_limit("20/hour")
+FAILED_PER_ACCOUNT = parse_limit("200/hour")
 
 
 @app.post("/login")
 @limiter.limit("5/minute")
-@limiter.limit("20/hour", key_func=login_account_key)
 def login(
     request: Request,
     response: Response,
-    data: LoginRequest = Depends(login_data)
+    data: LoginRequest
 ):
+
+    account = data.username.lower()
+    failure_limits = (
+        (FAILED_PER_ADDRESS, "login-address", account, get_remote_address(request)),
+        (FAILED_PER_ACCOUNT, "login-account", account)
+    )
+
+    for failure_limit in failure_limits:
+        if not limiter.limiter.test(*failure_limit):
+            return too_many_requests(*failure_limit)
 
     session = authenticate_session(
         data.username,
@@ -242,6 +288,8 @@ def login(
     )
 
     if session is None:
+        for failure_limit in failure_limits:
+            limiter.limiter.hit(*failure_limit)
         raise HTTPException(
             status_code=401,
             detail="Invalid username or password"
@@ -297,6 +345,29 @@ def get_verified_user(
         )
 
     return user_id
+
+
+# Provider calls can take minutes. Limiting them keeps worker threads free for everything else.
+AI_SLOTS = threading.BoundedSemaphore(int(os.getenv("AI_MAX_CONCURRENCY", "20")))
+
+
+def get_ai_user(
+    user_id: int = Depends(get_verified_user)
+):
+
+    slots = AI_SLOTS
+
+    if not slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="The service is busy. Please try again shortly.",
+            headers={"Retry-After": "30"}
+        )
+
+    try:
+        yield user_id
+    finally:
+        slots.release()
 
 
 @app.get("/me")
@@ -364,13 +435,8 @@ def update_profile(
     user_id: int = Depends(get_verified_user)
 ):
 
-    save_user_profile(
-        user_id,
-        data.linkedin_url,
-        data.target_role,
-        data.target_market,
-        data.timezone
-    )
+    # Fields left out of the request keep their current value.
+    update_user_profile(user_id, data.model_dump(exclude_unset=True))
 
     return {"message": "Profile saved successfully"}
 
@@ -422,29 +488,18 @@ def conversation_details(
 # --------------------------------------------------
 
 @app.post("/profile/analyze")
-@limiter.limit("3/hour", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("3/hour", key_func=get_user_rate_limit_key)
 def analyze_profile(
     request: Request,
-    user_id: int = Depends(get_verified_user)
+    refresh: bool = False,
+    user_id: int = Depends(get_ai_user)
 ):
 
-    try:
-        conversation_id, response = start_profile_analysis(
-            user_id
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Profile analysis input is invalid or incomplete"
-        )
-
-    if conversation_id is None:
-        raise HTTPException(
-            status_code=502,
-            detail="Profile analysis failed"
-        )
+    conversation_id, response = start_profile_analysis(
+        user_id,
+        refresh
+    )
 
     return {
         "conversation_id": conversation_id,
@@ -461,31 +516,18 @@ class JobFitRequest(BaseModel):
 
 
 @app.post("/job-fit")
-@limiter.limit("10/hour", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("10/hour", key_func=get_user_rate_limit_key)
 def job_fit(
     request: Request,
     data: JobFitRequest,
-    user_id: int = Depends(get_verified_user)
+    user_id: int = Depends(get_ai_user)
 ):
 
-    try:
-        conversation_id, response = start_job_fit(
-            user_id,
-            data.job_description
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Job fit input is invalid or incomplete"
-        )
-
-    if conversation_id is None:
-        raise HTTPException(
-            status_code=502,
-            detail="Job fit analysis failed"
-        )
+    conversation_id, response = start_job_fit(
+        user_id,
+        data.job_description
+    )
 
     return {
         "conversation_id": conversation_id,
@@ -498,29 +540,16 @@ def job_fit(
 # --------------------------------------------------
 
 @app.post("/career-roadmap")
-@limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 def career_roadmap(
     request: Request,
-    user_id: int = Depends(get_verified_user)
+    user_id: int = Depends(get_ai_user)
 ):
 
-    try:
-        conversation_id, response = start_career_roadmap(
-            user_id
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Career profile is invalid or incomplete"
-        )
-
-    if conversation_id is None:
-        raise HTTPException(
-            status_code=502,
-            detail="Career roadmap generation failed"
-        )
+    conversation_id, response = start_career_roadmap(
+        user_id
+    )
 
     return {
         "conversation_id": conversation_id,
@@ -533,35 +562,24 @@ def career_roadmap(
 # --------------------------------------------------
 
 @app.post("/internships/search")
-@limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 def internships(
     request: Request,
-    country: str = Query(default="us", pattern=r"^[A-Za-z]{2}$"),
-    user_id: int = Depends(get_verified_user)
+    country: str | None = Query(default=None, pattern=r"^[A-Za-z]{2}$"),
+    user_id: int = Depends(get_ai_user)
 ):
 
-    try:
-        conversation_id, response = start_internship_search(
-            user_id,
-            country
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Internship search input is invalid or incomplete"
-        )
-
-    if conversation_id is None:
-        raise HTTPException(
-            status_code=502,
-            detail="Internship search failed"
-        )
+    conversation_id, response, listings, unlisted_links = start_internship_search(
+        user_id,
+        country
+    )
 
     return {
         "conversation_id": conversation_id,
-        "response": response
+        "response": response,
+        "job_listings": listings,
+        "unlisted_links": unlisted_links
     }
 
 
@@ -575,32 +593,19 @@ class LinkedInPostRequest(BaseModel):
 
 
 @app.post("/linkedin/post")
-@limiter.limit("10/hour", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("10/hour", key_func=get_user_rate_limit_key)
 def linkedin_post(
     request: Request,
     data: LinkedInPostRequest,
-    user_id: int = Depends(get_verified_user)
+    user_id: int = Depends(get_ai_user)
 ):
 
-    try:
-        conversation_id, response = start_linkedin_post(
-            user_id,
-            data.achievement,
-            data.post_type
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid or incomplete post information"
-        )
-
-    if conversation_id is None:
-        raise HTTPException(
-            status_code=502,
-            detail="Post generation failed"
-        )
+    conversation_id, response = start_linkedin_post(
+        user_id,
+        data.achievement,
+        data.post_type
+    )
 
     return {
         "conversation_id": conversation_id,
@@ -613,29 +618,16 @@ def linkedin_post(
 # --------------------------------------------------
 
 @app.post("/career-discovery")
-@limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 def career_discovery(
     request: Request,
-    user_id: int = Depends(get_verified_user)
+    user_id: int = Depends(get_ai_user)
 ):
 
-    try:
-        conversation_id, response = begin_career_discovery(
-            user_id
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Unable to start career discovery"
-        )
-
-    if conversation_id is None:
-        raise HTTPException(
-            status_code=502,
-            detail="Career discovery failed"
-        )
+    conversation_id, response = begin_career_discovery(
+        user_id
+    )
 
     return {
         "conversation_id": conversation_id,
@@ -652,13 +644,13 @@ class FollowUpRequest(BaseModel):
 
 
 @app.post("/conversations/{conversation_id}/messages")
-@limiter.limit("10/minute", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("10/minute", key_func=get_user_rate_limit_key)
 def followup(
     request: Request,
     conversation_id: int,
     data: FollowUpRequest,
-    user_id: int = Depends(get_verified_user)
+    user_id: int = Depends(get_ai_user)
 ):
 
     response = handle_followup(
@@ -685,6 +677,8 @@ def followup(
 
 @app.get("/events")
 def events(
+    status: Literal["upcoming", "completed", "cancelled", "all"] = "upcoming",
+    include_past: bool = False,
     user_id: int = Depends(get_verified_user)
 ):
 
@@ -692,36 +686,41 @@ def events(
 
     timezone = profile.get("timezone") or "UTC"
 
-    result = get_upcoming_events(
+    result = get_events(
         user_id,
-        timezone
+        timezone,
+        status=None if status == "all" else status,
+        include_past=include_past
     )
 
     return {"events": result}
 
 
 @app.post("/events/suggest")
-@limiter.limit("10/minute", key_func=get_user_rate_limit_key)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
+@limiter.limit("10/minute", key_func=get_user_rate_limit_key)
 def suggest_event(
     request: Request,
     data: FollowUpRequest,
-    user_id: int = Depends(get_verified_user)
+    user_id: int = Depends(get_ai_user)
 ):
 
-    event = suggest_career_event(
+    suggested = suggest_career_events(
         user_id,
         data.message
     )
 
-    return {"event": event}
+    # "event" is the first suggestion, kept for clients that handle only one.
+    return {"event": suggested[0] if suggested else None, "events": suggested}
 
 
 CareerEventRequest = CareerEvent
 
 
 @app.post("/events", status_code=201)
+@limiter.limit("60/hour", key_func=get_user_rate_limit_key)
 def confirm_event(
+    request: Request,
     data: CareerEventRequest,
     user_id: int = Depends(get_verified_user)
 ):
@@ -784,10 +783,12 @@ class VerifyEmailRequest(BaseModel):
 @limiter.limit("10/minute")
 def verify_user_email(
     request: Request,
-    data: VerifyEmailRequest
+    data: VerifyEmailRequest,
+    user_id: int = Depends(get_current_user)
 ):
 
-    verified = verify_email(data.token)
+    # Signing in proves the reader of the email also created the account.
+    verified = verify_email(data.token, expected_user_id=user_id)
 
     if not verified:
         raise HTTPException(

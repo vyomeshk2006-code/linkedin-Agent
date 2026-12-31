@@ -1,7 +1,7 @@
 import os
 from datetime import date, timedelta
 from pathlib import Path
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 import api
 from agent import conversation_service as service
-from agent.event_extractor import extract_career_event
+from agent.event_extractor import extract_career_events
 from agent.internship_advisor import find_internships
 from utils import auth, account_token_manager as tokens, profile_manager as profiles
 from utils.conversation_manager import get_conversation, append_exchange, get_user_conversations
@@ -91,16 +91,16 @@ def test_live_listings_prompt():
         assert "https://example.com/jobs/123" in call.call_args.args[0]
 
 
-@pytest.mark.parametrize("answer", ["garbage", '{"title":"test","event_type":"bad","event_date":"2030-01-01"}', '[]'])
+@pytest.mark.parametrize("answer", ["garbage", '{"title":"test","event_type":"bad","event_date":"2030-01-01"}'])
 def test_bad_event_output(answer):
     with patch("agent.event_extractor.ask_claude", return_value=answer):
         with pytest.raises(UpstreamError):
-            extract_career_event("interview", "2026-01-01", "UTC")
+            extract_career_events("interview", "2026-01-01", "UTC")
 
 
 def test_expired_event_output():
     with patch("agent.event_extractor.ask_claude", return_value='{"title":"Interview","event_type":"interview","event_date":"2025-01-01"}'):
-        assert extract_career_event("interview", "2026-01-01", "UTC") is None
+        assert extract_career_events("interview", "2026-01-01", "UTC") == []
 
 
 def test_account_lifecycle(database):
@@ -128,7 +128,7 @@ def test_account_lifecycle(database):
             assert get_session_user(old_session) is None
             assert client.get("/me").status_code == 401
             assert client.post("/reset-password", json={"token":reset,"new_password":PASSWORD}).status_code == 400
-            assert tokens.validate_account_token(other, "password_reset") is None
+            assert client.post("/reset-password", json={"token":other,"new_password":PASSWORD}).status_code == 400
             assert client.post("/login", json={"username":"tester","password":PASSWORD}).status_code == 401
             assert client.post("/login", json={"username":"tester","password":NEW_PASSWORD}).status_code == 200
             assert client.post("/logout").status_code == 200
@@ -190,5 +190,7 @@ def test_reset_rollback(user, database):
         conn.execute("ALTER TABLE user_sessions RENAME TO temporarily_unavailable")
     with pytest.raises(psycopg.errors.UndefinedTable):
         auth.reset_password(token, NEW_PASSWORD)
-    assert tokens.validate_account_token(token, "password_reset") == user
-    assert auth.login_user("tester", PASSWORD) == user
+    with psycopg.connect(database) as conn:
+        conn.execute("ALTER TABLE temporarily_unavailable RENAME TO user_sessions")
+    assert auth.authenticate_session("tester", PASSWORD)[0] == user
+    assert auth.reset_password(token, NEW_PASSWORD)

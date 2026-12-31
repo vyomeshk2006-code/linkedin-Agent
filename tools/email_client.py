@@ -37,4 +37,3 @@ def send_email(to_email, subject, message):
 
     response.raise_for_status()
 
-    return response.json()

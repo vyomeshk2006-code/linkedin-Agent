@@ -2,8 +2,13 @@ import os
 import requests
 from dotenv import load_dotenv
 from utils.errors import ConfigurationError, UpstreamError
+from utils.validation import clean_external
 
 load_dotenv()
+
+
+def _web_link(value):
+    return value if isinstance(value, str) and value.lower().startswith(("https://", "http://")) else None
 
 
 def search_jobs(query, country="us"):
@@ -19,7 +24,7 @@ def search_jobs(query, country="us"):
         )
         response.raise_for_status()
         data = response.json()
-        jobs = data["data"]["jobs"]
+        jobs = clean_external(data["data"]["jobs"])
         if not isinstance(jobs, list) or any(not isinstance(job, dict) for job in jobs):
             raise ValueError("Invalid job result")
         if data.get("status") not in (None, "OK", "ok", "success"):
@@ -37,7 +42,7 @@ def search_jobs(query, country="us"):
                 str(job[k]) for k in ("job_city", "job_state", "job_country") if job.get(k)
             ),
             "description": str(job.get("job_description") or "")[:2500],
-            "apply_link": job.get("job_apply_link"),
+            "apply_link": _web_link(job.get("job_apply_link")),
             "posted_at": job.get("job_posted_at_datetime_utc"),
             "is_remote": job.get("job_is_remote"),
         }

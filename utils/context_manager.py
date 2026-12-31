@@ -6,12 +6,16 @@ from utils.conversation_manager import get_conversation
 from utils.message_manager import get_conversation_history
 from utils.event_manager import get_upcoming_events
 
+MAX_CONTEXT_EVENTS = 10
+MAX_EVENT_DESCRIPTION = 500
+RECENT_MESSAGES = 20
+
 
 def build_initial_context(user_id, feature, task_input, profile=None):
     profile = (get_user_profile(user_id) if profile is None else profile) or {}
     timezone = profile.get("timezone") or "UTC"
     today = datetime.now(ZoneInfo(timezone)).date()
-    events = get_upcoming_events(user_id, timezone)
+    events = get_upcoming_events(user_id, timezone, limit=MAX_CONTEXT_EVENTS)
     return {
         "current_date": today.isoformat(),
         "timezone": timezone,
@@ -24,7 +28,7 @@ def build_initial_context(user_id, feature, task_input, profile=None):
         "upcoming_events": [
             {"event_id": event["event_id"], "title": event["title"],
              "event_type": event["event_type"], "event_date": event["event_date"].isoformat(),
-             "description": event["description"],
+             "description": (event["description"] or "")[:MAX_EVENT_DESCRIPTION] or None,
              "days_remaining": (event["event_date"] - today).days}
             for event in events
         ],
@@ -38,10 +42,12 @@ def build_context(user_id, conversation_id):
         return None
     context = build_initial_context(user_id, conversation["feature"], conversation["task_input"])
     timezone = ZoneInfo(context["timezone"])
-    history = get_conversation_history(user_id, conversation_id, include_timestamps=True, limit=10)
+    history = get_conversation_history(user_id, conversation_id, include_timestamps=True, limit=RECENT_MESSAGES)
     context["conversation_history"] = [
         {"role": message["role"],
-         "content": f"[Sent at: {message['created_at'].astimezone(timezone).isoformat()}]\n{message['content']}"}
+         # Only user messages are stamped, so Claude does not learn to write the stamp itself.
+         "content": (f"[Sent at: {message['created_at'].astimezone(timezone).isoformat()}]\n"
+                     if message["role"] == "user" else "") + message["content"]}
         for message in history
     ]
     context["summary"] = conversation.get("summary")

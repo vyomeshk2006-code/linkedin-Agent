@@ -1,8 +1,19 @@
 import os
 
+import requests
+
 from utils.database import get_connection
-from utils.account_token_manager import create_account_token
+from utils.account_token_manager import create_account_token, delete_account_token
 from tools.email_client import send_email
+
+
+def _send_token_email(token, *message):
+    try:
+        send_email(*message)
+    except (requests.HTTPError, ValueError):
+        # Definitely not delivered, so do not count it towards the hourly limit.
+        delete_account_token(token)
+        raise
 
 
 def request_email_verification(user_id):
@@ -42,12 +53,14 @@ def request_email_verification(user_id):
 
     message = (
         "Welcome to LinkedIn Career Agent!\n\n"
-        "Verify your email using the following link:\n"
+        "Sign in, then verify your email using the following link:\n"
         f"{verification_link}\n\n"
-        "This link expires in 24 hours."
+        "This link expires in 24 hours.\n"
+        "If you did not create this account, ignore this email."
     )
 
-    send_email(
+    _send_token_email(
+        token,
         email,
         "Verify your email",
         message
@@ -61,18 +74,19 @@ def request_password_reset(email):
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT user_id
+                SELECT user_id, email
                 FROM users
-                WHERE email = %s
-                AND email_verified = TRUE;
-            """, (email,))
+                WHERE lower(email) = lower(%s)
+                ORDER BY (email = %s) DESC, user_id LIMIT 1;
+            """, (email, email))
 
             result = cur.fetchone()
 
     if result is None:
         return
 
-    user_id = result[0]
+    # Always send to the stored address, never to the submitted one.
+    user_id, email = result
 
     frontend_url = os.getenv("FRONTEND_URL", "").rstrip("/")
 
@@ -96,7 +110,8 @@ def request_password_reset(email):
         "Ignore this email if you did not request it."
     )
 
-    send_email(
+    _send_token_email(
+        token,
         email,
         "Reset your password",
         message
