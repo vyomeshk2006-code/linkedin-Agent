@@ -34,6 +34,10 @@ def create_account_token(user_id, purpose, *, throttle=False):
                 if cur.fetchone()[0] >= 3:
                     return None
             cur.execute("""
+                DELETE FROM account_tokens
+                WHERE user_id = %s AND expires_at < CURRENT_TIMESTAMP - interval '1 day'
+            """, (user_id,))
+            cur.execute("""
                 INSERT INTO account_tokens
                 (user_id, token_hash, purpose, expires_at)
                 VALUES (%s, %s, %s, %s);
@@ -42,30 +46,9 @@ def create_account_token(user_id, purpose, *, throttle=False):
     return token
 
 
-def validate_account_token(token, purpose):
-
-    if not token:
-        return None
-
-    token_hash = hash_token(token)
-
+def delete_account_token(token):
     with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT user_id
-                FROM account_tokens
-                WHERE token_hash = %s
-                AND purpose = %s
-                AND expires_at > CURRENT_TIMESTAMP
-                AND used_at IS NULL;
-            """, (token_hash, purpose))
-
-            result = cur.fetchone()
-
-    if result is None:
-        return None
-
-    return result[0]
+        conn.execute("DELETE FROM account_tokens WHERE token_hash = %s", (hash_token(token),))
 
 
 def consume_account_token(cur, token, purpose):

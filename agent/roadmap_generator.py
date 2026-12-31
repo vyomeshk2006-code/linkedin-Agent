@@ -23,8 +23,8 @@ def generate_roadmap(profile_data, user_goals, location,
     Recorded Upcoming Career Events:
     {upcoming_events}
 
-    Target Role: {user_goals}
-    Target Market: {location}
+    Target Role: {user_goals or "Not specified"}
+    Target Market: {location or "Not specified"}
 
     Current Profile:
     {profile_data}

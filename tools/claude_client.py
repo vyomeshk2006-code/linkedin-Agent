@@ -2,15 +2,24 @@ import os
 from anthropic import Anthropic, APIError, APITimeoutError
 from dotenv import load_dotenv
 from utils.errors import ConfigurationError, UpstreamError
+from utils.validation import clean_external
 
 load_dotenv()
 
+TRUNCATED_NOTE = "\n\n[This answer reached the length limit. Ask a follow-up question to continue.]"
 
-def ask_claude(prompt, system_prompt=None, conversation_history=None, api_key=None, *, max_tokens=4096):
+
+def ensure_claude_configured():
+    """Fail before paying for other providers whose output Claude would process."""
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        raise ConfigurationError("Claude API is not configured")
+
+
+def ask_claude(prompt, system_prompt=None, conversation_history=None, api_key=None, *, max_tokens=8192):
     key = api_key or os.getenv("ANTHROPIC_API_KEY")
     if not key:
         raise ConfigurationError("Claude API is not configured")
-    client = Anthropic(api_key=key, timeout=90.0, max_retries=1)
+    client = Anthropic(api_key=key, timeout=180.0, max_retries=1)
     messages = list(conversation_history or [])
     messages.append({"role": "user", "content": prompt})
     kwargs = {
@@ -28,6 +37,11 @@ def ask_claude(prompt, system_prompt=None, conversation_history=None, api_key=No
         raise UpstreamError("Claude") from exc
     text = "\n".join(block.text for block in response.content
                      if getattr(block, "type", None) == "text" and getattr(block, "text", None))
-    if not text.strip() or response.stop_reason not in ("end_turn", "stop_sequence"):
+    text = clean_external(text)
+    if not text.strip() or response.stop_reason not in ("end_turn", "stop_sequence", "max_tokens"):
         raise UpstreamError("Claude")
+    if response.stop_reason == "max_tokens":
+        # The answer is already paid for and mostly useful, so keep it.
+        text += TRUNCATED_NOTE
     return text
+

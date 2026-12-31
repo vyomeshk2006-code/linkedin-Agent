@@ -14,3 +14,11 @@ class ConfigurationError(Exception):
 
 class ConflictError(Exception):
     pass
+
+
+class InputRequiredError(ValueError):
+    """The user must provide something first. The message and code are shown to them."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)

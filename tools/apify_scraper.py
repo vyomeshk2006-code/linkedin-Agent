@@ -3,7 +3,7 @@ import time
 import requests
 from dotenv import load_dotenv
 from utils.errors import ConfigurationError, UpstreamError
-from utils.validation import normalize_linkedin_url
+from utils.validation import clean_external, normalize_linkedin_url
 
 load_dotenv()
 BASE = "https://api.apify.com/v2"
@@ -18,6 +18,25 @@ def _json_request(method, url, headers, **kwargs):
         raise UpstreamError("Apify", timeout=True) from exc
     except (requests.RequestException, ValueError) as exc:
         raise UpstreamError("Apify") from exc
+
+
+def _get_with_retry(url, headers, **kwargs):
+    """Reads are free to repeat, and one network blip should not lose a paid run."""
+    for attempt in range(3):
+        try:
+            return _json_request("GET", url, headers, **kwargs)
+        except UpstreamError:
+            if attempt == 2:
+                raise
+            time.sleep(2)
+
+
+def _abort_run(run_id, headers):
+    """Best effort: avoid leaving a paid run going when its result is no longer wanted."""
+    try:
+        _json_request("POST", f"{BASE}/actor-runs/{run_id}/abort", headers)
+    except UpstreamError:
+        pass
 
 
 def _run_actor(actor, payload, key):
@@ -36,22 +55,22 @@ def _run_actor(actor, payload, key):
             dataset_id = run.get("defaultDatasetId")
             if not isinstance(dataset_id, str):
                 raise UpstreamError("Apify")
-            items = _json_request("GET", f"{BASE}/datasets/{dataset_id}/items", headers,
-                                  params={"limit": 20})
+            items = _get_with_retry(f"{BASE}/datasets/{dataset_id}/items", headers,
+                                    params={"limit": 20})
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 raise UpstreamError("Apify")
-            return items
+            return clean_external(items)
         if status in {"FAILED", "ABORTED", "TIMED-OUT"}:
             raise UpstreamError("Apify")
         if time.monotonic() >= deadline:
-            # Best effort cancellation avoids leaving a paid run running after a timeout.
-            try:
-                _json_request("POST", f"{BASE}/actor-runs/{run_id}/abort", headers)
-            except UpstreamError:
-                pass
+            _abort_run(run_id, headers)
             raise UpstreamError("Apify", timeout=True)
         time.sleep(5)
-        result = _json_request("GET", f"{BASE}/actor-runs/{run_id}", headers)
+        try:
+            result = _get_with_retry(f"{BASE}/actor-runs/{run_id}", headers)
+        except UpstreamError:
+            _abort_run(run_id, headers)
+            raise
         run = result.get("data") if isinstance(result, dict) else None
         if not isinstance(run, dict):
             raise UpstreamError("Apify")

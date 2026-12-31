@@ -3,24 +3,6 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 
-def create_conversation(user_id, feature, title=None, task_input=None):
-
-    if task_input is None:
-        task_input = {}
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO conversations
-                (user_id, feature, title, task_input)
-                VALUES (%s, %s, %s, %s)
-                RETURNING conversation_id;
-            """, (user_id, feature, title, Jsonb(task_input)))
-
-            conversation_id = cur.fetchone()[0]
-
-    return conversation_id
-
 def get_conversation(user_id, conversation_id):
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
