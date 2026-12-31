@@ -8,6 +8,17 @@ def create_career_event(user_id, title, event_type,
 
     with get_connection() as conn:
         with conn.cursor() as cur:
+            # Serialize confirmations for the same user to make retries idempotent.
+            cur.execute("SELECT user_id FROM users WHERE user_id = %s FOR UPDATE", (user_id,))
+            cur.execute("""
+                SELECT event_id FROM career_events
+                WHERE user_id = %s AND title = %s AND event_type = %s
+                AND event_date = %s AND description IS NOT DISTINCT FROM %s
+                AND status = 'upcoming' ORDER BY event_id LIMIT 1
+            """, (user_id, title, event_type, event_date, description))
+            existing = cur.fetchone()
+            if existing:
+                return existing[0]
             cur.execute("""
                 INSERT INTO career_events
                 (user_id, title, event_type, event_date, description)

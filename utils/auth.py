@@ -1,9 +1,10 @@
 from utils.database import get_connection
 from psycopg.errors import UniqueViolation
-from utils.account_token_manager import consume_account_token
+from utils.account_token_manager import consume_account_token, lock_token_user
 
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import VerificationError, InvalidHashError
+from utils.session_manager import create_session
 
 ph = PasswordHasher()
 
@@ -13,7 +14,7 @@ def hash_password(password):
 def verify_password(password, password_hash):
     try:
         return ph.verify(password_hash, password)
-    except VerifyMismatchError:
+    except (VerificationError, InvalidHashError):
         return False
     
 def register_user(full_name, username, email, password):
@@ -55,11 +56,24 @@ def login_user(username, password):
         else:
             return None
 
+def authenticate_session(username, password):
+    # Serialize credential validation and session insertion with password reset.
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id, password_hash FROM users WHERE username = %s FOR UPDATE", (username,))
+            row = cur.fetchone()
+            if row is None or not verify_password(password, row[1]):
+                return None
+            return row[0], create_session(row[0], cur=cur)
+
+
 def verify_email(token):
 
     with get_connection() as conn:
         with conn.cursor() as cur:
 
+            if lock_token_user(cur, token, "email_verification") is None:
+                return False
             user_id = consume_account_token(
                 cur, token, "email_verification"
             )
@@ -88,6 +102,8 @@ def reset_password(token, new_password):
     with get_connection() as conn:
         with conn.cursor() as cur:
 
+            if lock_token_user(cur, token, "password_reset") is None:
+                return False
             user_id = consume_account_token(
                 cur, token, "password_reset"
             )
@@ -135,3 +151,4 @@ def is_email_verified(user_id):
         return False
 
     return result[0]
+

@@ -5,7 +5,7 @@ from fastapi import (
     Cookie,
     Depends,
     BackgroundTasks,
-    Request
+    Request, Query
 )
 
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,9 +14,16 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator, StringConstraints
 from datetime import date
-from typing import Literal
+from typing import Literal, Annotated
+import os
+import logging
+import psycopg
+from fastapi.responses import JSONResponse
+from utils.errors import UpstreamError, ConfigurationError, ConflictError
+from utils.validation import normalize_linkedin_url, validate_timezone
+from agent.event_extractor import CareerEvent
 
 from utils.profile_manager import (
     get_user_profile,
@@ -24,7 +31,6 @@ from utils.profile_manager import (
 )
 
 from utils.session_manager import (
-    create_session,
     get_session_user,
     delete_session
 )
@@ -48,7 +54,7 @@ from utils.event_manager import (
 
 from utils.auth import (
     register_user,
-    login_user,
+    authenticate_session,
     verify_email,
     reset_password,
     is_email_verified
@@ -72,6 +78,52 @@ from utils.message_manager import get_conversation_history
 # --------------------------------------------------
 
 app = FastAPI(title="Linkedin Career Agent")
+logger = logging.getLogger(__name__)
+origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
+cookie_secure = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
+cookie_samesite = os.getenv("SESSION_COOKIE_SAMESITE", "lax").lower()
+if "*" in origins or cookie_samesite not in ("lax", "strict", "none") or (cookie_samesite == "none" and not cookie_secure):
+    raise ConfigurationError("Invalid CORS or cookie configuration")
+
+
+@app.exception_handler(UpstreamError)
+def upstream_error(request, exc):
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+@app.exception_handler(ConflictError)
+def conflict_error(request, exc):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(ConfigurationError)
+@app.exception_handler(psycopg.Error)
+def unavailable(request, exc):
+    logger.error("Backend unavailable: %s", type(exc).__name__)
+    return JSONResponse(status_code=503, content={"detail": "Service temporarily unavailable"})
+
+
+@app.middleware("http")
+async def reject_untrusted_origin(request, call_next):
+    origin = request.headers.get("origin")
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin:
+        if origin not in origins and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse(status_code=403, content={"detail": "Origin not allowed"})
+    return await call_next(request)
+
+
+def deliver_account_email(operation, argument):
+    try:
+        operation(argument)
+    except Exception as exc:
+        # Provider exceptions may contain secret tokens or recipient information.
+        logger.error("Account email delivery failed: %s", type(exc).__name__)
+
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=50)]
+Message = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
+
 
 
 # --------------------------------------------------
@@ -80,7 +132,7 @@ app = FastAPI(title="Linkedin Career Agent")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH"],
     allow_headers=["Content-Type"]
@@ -93,7 +145,8 @@ app.add_middleware(
 
 limiter = Limiter(
     key_func=get_remote_address,
-    key_style="endpoint"
+    key_style="endpoint",
+    storage_uri=os.getenv("RATE_LIMIT_STORAGE_URI", "memory://")
 )
 
 app.state.limiter = limiter
@@ -118,8 +171,8 @@ def home():
 # --------------------------------------------------
 
 class RegisterRequest(BaseModel):
-    full_name: str = Field(min_length=1, max_length=100)
-    username: str = Field(min_length=3, max_length=50)
+    full_name: Name
+    username: Username
     email: EmailStr
     password: str = Field(min_length=15, max_length=128)
 
@@ -146,7 +199,7 @@ def register(
         )
 
     background_tasks.add_task(
-        request_email_verification,
+        deliver_account_email, request_email_verification,
         user_id
     )
 
@@ -161,37 +214,47 @@ def register(
 # --------------------------------------------------
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: Username
+    password: str = Field(min_length=1, max_length=128)
+
+
+def login_data(request: Request, data: LoginRequest):
+    request.state.login_account = data.username.casefold()
+    return data
+
+
+def login_account_key(request: Request):
+    return "login:" + request.state.login_account
 
 
 @app.post("/login")
 @limiter.limit("5/minute")
+@limiter.limit("20/hour", key_func=login_account_key)
 def login(
     request: Request,
-    data: LoginRequest,
-    response: Response
+    response: Response,
+    data: LoginRequest = Depends(login_data)
 ):
 
-    user_id = login_user(
+    session = authenticate_session(
         data.username,
         data.password
     )
 
-    if user_id is None:
+    if session is None:
         raise HTTPException(
             status_code=401,
             detail="Invalid username or password"
         )
 
-    token = create_session(user_id)
+    user_id, token = session
 
     response.set_cookie(
         key="session_token",
         value=token,
         httponly=True,
-        secure=False,
-        samesite="lax",
+        secure=cookie_secure,
+        samesite=cookie_samesite,
         max_age=86400
     )
 
@@ -259,7 +322,7 @@ def logout(
 
     delete_session(session_token)
 
-    response.delete_cookie(key="session_token")
+    response.delete_cookie(key="session_token", httponly=True, secure=cookie_secure, samesite=cookie_samesite)
 
     return {"message": "Logout successful"}
 
@@ -279,10 +342,20 @@ def profile(
 
 
 class ProfileRequest(BaseModel):
-    linkedin_url: str | None = None
-    target_role: str | None = None
-    target_market: str | None = None
+    linkedin_url: str | None = Field(default=None, max_length=2048)
+    target_role: Name | None = None
+    target_market: Name | None = None
     timezone: str = "UTC"
+
+    @field_validator("linkedin_url")
+    @classmethod
+    def valid_url(cls, value):
+        return normalize_linkedin_url(value) if value is not None else None
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value):
+        return validate_timezone(value)
 
 
 @app.put("/profile")
@@ -350,6 +423,7 @@ def conversation_details(
 
 @app.post("/profile/analyze")
 @limiter.limit("3/hour", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def analyze_profile(
     request: Request,
     user_id: int = Depends(get_verified_user)
@@ -383,11 +457,12 @@ def analyze_profile(
 # --------------------------------------------------
 
 class JobFitRequest(BaseModel):
-    job_description: str = Field(min_length=1)
+    job_description: Message
 
 
 @app.post("/job-fit")
 @limiter.limit("10/hour", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def job_fit(
     request: Request,
     data: JobFitRequest,
@@ -424,6 +499,7 @@ def job_fit(
 
 @app.post("/career-roadmap")
 @limiter.limit("5/hour", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def career_roadmap(
     request: Request,
     user_id: int = Depends(get_verified_user)
@@ -458,9 +534,10 @@ def career_roadmap(
 
 @app.post("/internships/search")
 @limiter.limit("5/hour", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def internships(
     request: Request,
-    country: str = "us",
+    country: str = Query(default="us", pattern=r"^[A-Za-z]{2}$"),
     user_id: int = Depends(get_verified_user)
 ):
 
@@ -493,12 +570,13 @@ def internships(
 # --------------------------------------------------
 
 class LinkedInPostRequest(BaseModel):
-    achievement: str = Field(min_length=1)
-    post_type: str = Field(min_length=1)
+    achievement: Message
+    post_type: Name
 
 
 @app.post("/linkedin/post")
 @limiter.limit("10/hour", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def linkedin_post(
     request: Request,
     data: LinkedInPostRequest,
@@ -536,6 +614,7 @@ def linkedin_post(
 
 @app.post("/career-discovery")
 @limiter.limit("5/hour", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def career_discovery(
     request: Request,
     user_id: int = Depends(get_verified_user)
@@ -569,11 +648,12 @@ def career_discovery(
 # --------------------------------------------------
 
 class FollowUpRequest(BaseModel):
-    message: str = Field(min_length=1)
+    message: Message
 
 
 @app.post("/conversations/{conversation_id}/messages")
 @limiter.limit("10/minute", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def followup(
     request: Request,
     conversation_id: int,
@@ -622,6 +702,7 @@ def events(
 
 @app.post("/events/suggest")
 @limiter.limit("10/minute", key_func=get_user_rate_limit_key)
+@limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 def suggest_event(
     request: Request,
     data: FollowUpRequest,
@@ -636,18 +717,7 @@ def suggest_event(
     return {"event": event}
 
 
-class CareerEventRequest(BaseModel):
-    title: str = Field(min_length=1)
-
-    event_type: Literal[
-        "interview",
-        "application_deadline",
-        "assessment",
-        "career_event"
-    ]
-
-    event_date: date
-    description: str | None = None
+CareerEventRequest = CareerEvent
 
 
 @app.post("/events", status_code=201)
@@ -656,10 +726,10 @@ def confirm_event(
     user_id: int = Depends(get_verified_user)
 ):
 
-    event_id = confirm_career_event(
-        user_id,
-        data.model_dump(mode="json")
-    )
+    try:
+        event_id = confirm_career_event(user_id, data.model_dump(mode="json"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
         "message": "Career event saved successfully",
@@ -744,7 +814,7 @@ def resend_verification(
 ):
 
     background_tasks.add_task(
-        request_email_verification,
+        deliver_account_email, request_email_verification,
         user_id
     )
 
@@ -770,7 +840,7 @@ def forgot_password(
 ):
 
     background_tasks.add_task(
-        request_password_reset,
+        deliver_account_email, request_password_reset,
         data.email
     )
 

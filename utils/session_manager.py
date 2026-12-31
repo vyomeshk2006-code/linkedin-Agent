@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from utils.database import get_connection
 
-def create_session(user_id):
+def create_session(user_id, cur=None):
 
     token = secrets.token_urlsafe(32)
 
@@ -12,13 +12,18 @@ def create_session(user_id):
 
     expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO user_sessions
-                (user_id, token_hash, expires_at)
-                VALUES (%s, %s, %s);
-            """, (user_id, token_hash, expires_at))
+    def insert(cursor):
+        cursor.execute("""
+            INSERT INTO user_sessions (user_id, token_hash, expires_at)
+            VALUES (%s, %s, %s);
+        """, (user_id, token_hash, expires_at))
+
+    if cur is not None:
+        insert(cur)
+    else:
+        with get_connection() as conn:
+            with conn.cursor() as cursor:
+                insert(cursor)
 
     return token
 

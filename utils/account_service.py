@@ -31,8 +31,10 @@ def request_email_verification(user_id):
         raise ValueError("FRONTEND_URL is not configured")
 
     token = create_account_token(
-        user_id, "email_verification"
+        user_id, "email_verification", throttle=True
     )
+    if token is None:
+        return False
 
     verification_link = (
         f"{frontend_url}/verify-email?token={token}"
@@ -78,8 +80,10 @@ def request_password_reset(email):
         raise ValueError("FRONTEND_URL is not configured")
 
     token = create_account_token(
-        user_id, "password_reset"
+        user_id, "password_reset", throttle=True
     )
+    if token is None:
+        return
 
     reset_link = (
         f"{frontend_url}/reset-password?token={token}"
