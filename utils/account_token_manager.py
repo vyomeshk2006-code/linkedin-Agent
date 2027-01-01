@@ -4,12 +4,16 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from utils.database import get_connection
 
+MAX_PER_ACCOUNT = 3
+MAX_PER_EMAIL = 10
+
 
 def hash_token(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
 def create_account_token(user_id, purpose, *, throttle=False):
+    """With throttle, return None once an account or email address reaches its hourly limit."""
 
     if purpose not in ("email_verification", "password_reset"):
         raise ValueError("Invalid token purpose")
@@ -31,7 +35,20 @@ def create_account_token(user_id, purpose, *, throttle=False):
                     SELECT count(*) FROM account_tokens
                     WHERE user_id = %s AND purpose = %s AND expires_at > %s
                 """, (user_id, purpose, expires_at - timedelta(hours=1)))
-                if cur.fetchone()[0] >= 3:
+                if cur.fetchone()[0] >= MAX_PER_ACCOUNT:
+                    return None
+                # Several unverified accounts can share an address, so also limit the address
+                # itself. The lock makes simultaneous requests for it count each other.
+                cur.execute("""
+                    SELECT pg_advisory_xact_lock(hashtextextended(lower(email), 0))
+                    FROM users WHERE user_id = %s
+                """, (user_id,))
+                cur.execute("""
+                    SELECT count(*) FROM account_tokens t JOIN users u USING (user_id)
+                    WHERE lower(u.email) = (SELECT lower(email) FROM users WHERE user_id = %s)
+                    AND t.purpose = %s AND t.expires_at > %s
+                """, (user_id, purpose, expires_at - timedelta(hours=1)))
+                if cur.fetchone()[0] >= MAX_PER_EMAIL:
                     return None
             cur.execute("""
                 DELETE FROM account_tokens

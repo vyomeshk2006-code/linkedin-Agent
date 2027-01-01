@@ -1,5 +1,6 @@
 from utils.database import get_connection
 from psycopg.errors import UniqueViolation
+from utils.errors import ConfigurationError
 from utils.account_token_manager import consume_account_token, lock_token_user
 
 from argon2 import PasswordHasher
@@ -21,11 +22,20 @@ def verify_password(password, password_hash):
         return False
     
 def register_user(full_name, username, email, password):
+    """Return the new user id, or None when the username is taken.
+
+    An email that is already registered is accepted here, because every later step looks
+    the same to the caller. Only one account per email can ever become verified.
+    """
     password_hash = hash_password(password)
 
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
+                # Older databases reject repeated emails, which would reveal them. Refuse everyone instead.
+                cur.execute("SELECT to_regclass('idx_users_verified_email')")
+                if cur.fetchone()[0] is None:
+                    raise ConfigurationError("Apply database/migrations/002_private_email_registration.sql")
                 cur.execute("""
                     INSERT INTO users
                     (full_name, username, email, password_hash)
@@ -69,74 +79,86 @@ def authenticate_session(username, password):
 def verify_email(token, expected_user_id=None):
     """expected_user_id stops a link from activating an account its reader did not create."""
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
 
-            token_user = lock_token_user(cur, token, "email_verification")
-            if token_user is None or expected_user_id not in (None, token_user):
-                return False
-            user_id = consume_account_token(
-                cur, token, "email_verification"
-            )
+                token_user = lock_token_user(cur, token, "email_verification")
+                if token_user is None or expected_user_id not in (None, token_user):
+                    return False
+                user_id = consume_account_token(
+                    cur, token, "email_verification"
+                )
 
-            if user_id is None:
-                return False
+                if user_id is None:
+                    return False
 
-            cur.execute("""
-                UPDATE users
-                SET email_verified = TRUE
-                WHERE user_id = %s;
-            """, (user_id,))
+                cur.execute("""
+                    UPDATE users
+                    SET email_verified = TRUE
+                    WHERE user_id = %s;
+                """, (user_id,))
 
-            if cur.rowcount != 1:
-                raise RuntimeError("Email verification failed")
+                if cur.rowcount != 1:
+                    raise RuntimeError("Email verification failed")
+    except UniqueViolation:
+        # Another account already verified this email.
+        return False
 
     return True
 
 def reset_password(token, new_password):
+    """Return the account's username, or None when the token is not usable."""
 
     if not 15 <= len(new_password) <= 128:
         raise ValueError("Invalid password length")
 
     password_hash = hash_password(new_password)
 
-    with get_connection() as conn:
-        with conn.cursor() as cur:
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
 
-            if lock_token_user(cur, token, "password_reset") is None:
-                return False
-            user_id = consume_account_token(
-                cur, token, "password_reset"
-            )
+                if lock_token_user(cur, token, "password_reset") is None:
+                    return None
+                user_id = consume_account_token(
+                    cur, token, "password_reset"
+                )
 
-            if user_id is None:
-                return False
+                if user_id is None:
+                    return None
 
-            cur.execute("""
-                UPDATE users
-                SET password_hash = %s,
-                    -- The reset link was sent to this address, which proves ownership.
-                    email_verified = TRUE
-                WHERE user_id = %s;
-            """, (password_hash, user_id))
+                cur.execute("""
+                    UPDATE users
+                    SET password_hash = %s,
+                        -- The reset link was sent to this address, which proves ownership.
+                        email_verified = TRUE
+                    WHERE user_id = %s
+                    RETURNING username;
+                """, (password_hash, user_id))
 
-            if cur.rowcount != 1:
-                raise RuntimeError("Password update failed")
+                row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError("Password update failed")
+                username = row[0]
 
-            cur.execute("""
-                DELETE FROM user_sessions
-                WHERE user_id = %s;
-            """, (user_id,))
+                cur.execute("""
+                    DELETE FROM user_sessions
+                    WHERE user_id = %s;
+                """, (user_id,))
 
-            cur.execute("""
-                UPDATE account_tokens
-                SET used_at = CURRENT_TIMESTAMP
-                WHERE user_id = %s
-                AND purpose = 'password_reset'
-                AND used_at IS NULL;
-            """, (user_id,))
+                cur.execute("""
+                    UPDATE account_tokens
+                    SET used_at = CURRENT_TIMESTAMP
+                    WHERE user_id = %s
+                    AND purpose = 'password_reset'
+                    AND used_at IS NULL;
+                """, (user_id,))
+    except UniqueViolation:
+        # Another account already verified this email.
+        return None
 
-    return True
+    return username
 
 def is_email_verified(user_id):
 

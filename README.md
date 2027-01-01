@@ -52,6 +52,11 @@ Explicitly confirmed events are saved separately from ordinary messages.
   the AI features are busy, include `Retry-After`.
 - `PUT /profile` changes only the fields you send. Send `null` to clear the URL, role,
   or market. Changing the LinkedIn URL clears the scraped profile.
+- `POST /register` gives the same 201 response whether or not the email is already
+  registered, so tell the user to check their email. A 409 means only that the username
+  is taken. If the email has a verified account, its owner gets a notice instead of a link.
+- `POST /reset-password` returns the `username`, because the owner may not know it.
+- A 429 from an AI endpoint can also mean the user already has two AI requests running.
 - `POST /verify-email` requires the user to be signed in to the account being verified.
 - `POST /profile/analyze` reuses a scrape less than 24 hours old. Add `?refresh=true`
   after the user edits their LinkedIn profile.
@@ -60,6 +65,31 @@ Explicitly confirmed events are saved separately from ordinary messages.
   and treat anything in `unlisted_links` as unverified.
 - `GET /events` accepts `status` (`upcoming`, `completed`, `cancelled`, `all`) and
   `include_past=true`. `POST /events/suggest` returns a list in `events`.
+
+## Login protection and recovery
+
+Failed logins are limited to 20 an hour per account and address, and 200 an hour per
+account overall. An attacker using about ten or more addresses can reach the second limit
+and block new logins to an account; existing sessions keep working.
+
+To recover, the owner completes an emailed password reset, then signs in from the same
+network address within 15 minutes. That permits one successful login past the
+account-wide limit. Trade-offs:
+
+- Recovery needs access to the mailbox. Nothing is remembered in the browser.
+- The exemption applies to the address, so others sharing it also skip the account-wide
+  limit for that time. They remain limited to 5 attempts a minute, and to 20 failures an
+  hour, which restart when the reset completes.
+- The account-wide count is not cleared, so other addresses stay blocked.
+- Reset requests are limited too: 3 an hour per account and per requesting address. An
+  attacker can use up the account's requests, but each one emails the owner a working
+  link, valid for 30 minutes.
+- With several workers this needs shared limiter storage.
+
+Verification emails are limited to 3 an hour per account and 10 an hour per email address,
+so nobody can flood a mailbox by registering it repeatedly. The cost is that someone who
+does so can delay a real owner's verification email by up to an hour. Unverified accounts
+are not removed automatically, and each one keeps its username.
 
 ## Testing
 
@@ -74,8 +104,9 @@ call paid provider APIs. Without that environment variable, DB tests are skipped
 
 ## Deployment notes
 
-- Configure exact HTTPS frontend origins, `FRONTEND_URL`, and
-  `SESSION_COOKIE_SECURE=true`. Prefer a same-site deployment; cross-site cookies
+- Set `APP_ENV=production`. The app then refuses to start unless `CORS_ORIGINS` and
+  `FRONTEND_URL` are public HTTPS addresses and secure cookies are on. In development,
+  which is the default, it refuses to start with a frontend that is not on localhost. Prefer a same-site deployment; cross-site cookies
   require additional configuration and may be blocked by browsers.
 - Default rate-limit storage is single-process memory. For multiple instances,
   use a shared backend (e.g. Redis, install the Redis extra for limits) and
@@ -85,6 +116,8 @@ call paid provider APIs. Without that environment variable, DB tests are skipped
   The email links currently target the future frontend.
 - External provider errors are mapped to safe HTTP errors, but live
   integration and deployment still require verification.
+- Each user can run two AI requests at once. This limit and `AI_MAX_CONCURRENCY` apply per
+  process, so several workers multiply both.
 - Each request to an AI feature holds a worker for as long as the providers take, which
   can be minutes. Set the proxy timeout to match, and tune `AI_MAX_CONCURRENCY`.
 - The historical `main.py` and `streamlit_app.py` are legacy demos, not supported

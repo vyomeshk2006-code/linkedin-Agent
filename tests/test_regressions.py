@@ -3,6 +3,7 @@ import threading
 import pytest
 import api
 from conftest import PW, URL, Resp, login, register
+from utils.ai_slots import AISlots
 from utils.profile_manager import get_user_profile
 
 def msg(c, cid, m): return c.post(f"/conversations/{cid}/messages", json={"message": m})
@@ -47,9 +48,13 @@ def test_post_uses_real_actor_name_field(new_user, ext):
     c = new_user(scraped=False); ext.profile = {"full_name": "Ada Lovelace", "headline": "CS", "experiences": [{"title": "TA"}], "skills": ["Rust"]}
     c.post("/profile/analyze"); c.post("/linkedin/post", json={"achievement": "x", "post_type": "project"}); t = ext.claude[-1]["messages"][0]["content"]; print(t[:220]); assert "Ada Lovelace" in t
 
-@pytest.mark.parametrize("a,b", [(("tester", "a@example.com"), ("Tester", "b@example.com")), (("usera", "a@example.com"), ("userb", "A@example.com"))])
-def test_case_insensitive_identity(client, a, b):
-    register(client, *a); assert register(client, *b).status_code == 409
+def test_case_insensitive_username(client):
+    register(client, "tester", "a@example.com"); assert register(client, "Tester", "b@example.com").status_code == 409
+
+def test_case_insensitive_verified_email(client, ext):
+    register(client, "usera", "a@example.com"); register(client, "userb", "A@example.com")
+    login(client, "usera"); assert client.post("/verify-email", json={"token": ext.token(0)}).status_code == 200
+    login(client, "userb"); assert client.post("/verify-email", json={"token": ext.token(1)}).status_code == 400
 
 def test_forgot_password_email_case(client, ext, db):
     register(client, "tester", "Jane@example.com"); db("update users set email_verified=true"); n = len(ext.emails)
@@ -207,7 +212,7 @@ def test_slow_provider_does_not_block_api(new_user, ext, client, monkeypatch):
     limiter = client.portal.call(anyio.to_thread.current_default_thread_limiter); old = limiter.total_tokens
     for u in users: u.portal = client.portal; u._transport.portal_factory = client._transport.portal_factory
     client.portal.call(setattr, limiter, "total_tokens", 4)  # defaults are 40 threads and 20 slots
-    monkeypatch.setattr(api, "AI_SLOTS", threading.BoundedSemaphore(3))
+    monkeypatch.setattr(api, "AI_SLOTS", AISlots(3, per_user=2))
     ext.claude_hook = lambda kw: (entered.release(), gate.wait(10))
     try:
         with ThreadPoolExecutor(5) as p:
@@ -238,10 +243,15 @@ def test_profile_put_rules(new_user):
 
 def test_migration_applies_to_old_database(db):
     from conftest import REPO; import psycopg
-    db("drop index idx_users_username_lower"); db("drop index idx_users_email_lower")
-    with psycopg.connect(db.dsn, autocommit=True) as c: c.execute((REPO / "database/migrations/001_case_insensitive_identity.sql").read_text())
+    for name in ("username_lower", "email", "verified_email"): db(f"drop index idx_users_{name}")
+    db("alter table users add constraint users_email_key unique (email)")  # the original schema
+    with psycopg.connect(db.dsn, autocommit=True) as c:
+        for path in sorted((REPO / "database/migrations").glob("*.sql")): c.execute(path.read_text())
     db("insert into users (full_name, username, email, password_hash) values ('a','Bob','a@x','h')")
     with pytest.raises(psycopg.errors.UniqueViolation): db("insert into users (full_name, username, email, password_hash) values ('a','bob','b@x','h')")
+    db("insert into users (full_name, username, email, password_hash) values ('a','amy','A@x','h')")
+    db("update users set email_verified = true where username = 'Bob'")
+    with pytest.raises(psycopg.errors.UniqueViolation): db("update users set email_verified = true where username = 'amy'")
 
 def test_dotdot_url():
     with pytest.raises(ValueError): api.ProfileRequest(linkedin_url="https://www.linkedin.com/in/..")
