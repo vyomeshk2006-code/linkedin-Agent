@@ -15,7 +15,7 @@ post = lambda c, p, b: c.post(p, json=b) if b else c.post(p)
 def test_register_duplicates_and_validation(client):
     assert register(client).status_code == 201
     assert register(client, "tester", "new@example.com").status_code == 409
-    assert register(client, "tester2", "tester@example.com").status_code == 409
+    assert register(client, "tester2", "tester@example.com").status_code == 201  # see test_security_hardening.py
     assert register(client, "x").status_code == 422
     assert register(client, "abc", "nope").status_code == 422
 

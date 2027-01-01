@@ -21,13 +21,14 @@ import logging
 import psycopg
 import json
 import math
-import threading
 import time
 from contextlib import asynccontextmanager
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from limits import parse as parse_limit
+from utils.ai_slots import AISlots
 from utils.database import close_pool
+from utils.settings import load_security_settings
 from utils.errors import UpstreamError, ConfigurationError, ConflictError, InputRequiredError
 from utils.validation import normalize_linkedin_url, reject_nul, validate_timezone
 from agent.event_extractor import CareerEvent
@@ -92,13 +93,12 @@ async def lifespan(app):
 
 app = FastAPI(title="Linkedin Career Agent", lifespan=lifespan)
 logger = logging.getLogger(__name__)
-origins = [origin.strip().rstrip("/") for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
-cookie_secure = os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
-cookie_samesite = os.getenv("SESSION_COOKIE_SAMESITE", "lax").lower()
-if "*" in origins or cookie_samesite not in ("lax", "strict", "none") or (cookie_samesite == "none" and not cookie_secure):
-    raise ConfigurationError("Invalid CORS or cookie configuration")
-if not cookie_secure and any(origin.startswith("https://") for origin in origins):
-    logger.warning("SESSION_COOKIE_SECURE is off although an HTTPS frontend is configured")
+settings = load_security_settings()
+origins = list(settings.origins)
+cookie_secure = settings.cookie_secure
+cookie_samesite = settings.cookie_samesite
+if settings.production and os.getenv("RATE_LIMIT_STORAGE_URI", "memory://").startswith("memory://"):
+    logger.warning("Rate limits are kept in memory: use one worker, or shared storage")
 
 
 @app.exception_handler(UpstreamError)
@@ -182,11 +182,11 @@ app.state.limiter = limiter
 # slowapi charges stacked limits from the bottom decorator up and stops at the first
 # failure, so the shorter limit goes below the shared daily one.
 
-def too_many_requests(limit, *key):
+def too_many_requests(limit, *key, detail="Too many requests. Please try again later."):
     reset_time = limiter.limiter.get_window_stats(limit, *key).reset_time
     return JSONResponse(
         status_code=429,
-        content={"detail": "Too many requests. Please try again later."},
+        content={"detail": detail},
         headers={"Retry-After": str(max(1, math.ceil(reset_time - time.time())))}
     )
 
@@ -217,13 +217,15 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=15, max_length=128)
 
 
-@app.post("/register", status_code=201)
+@app.post("/register", status_code=201, responses={409: {"description": "Username already taken. Never reports whether the email is registered."}})
 @limiter.limit("5/hour")
 def register(
     request: Request,
     data: RegisterRequest,
     background_tasks: BackgroundTasks
 ):
+    """Create an unverified account. The email owner is told by email, and only by email,
+    when the address already belongs to a verified account."""
 
     user_id = register_user(
         data.full_name,
@@ -235,7 +237,7 @@ def register(
     if user_id is None:
         raise HTTPException(
             status_code=409,
-            detail="Username or email already exists"
+            detail="Username is already taken"
         )
 
     background_tasks.add_task(
@@ -244,7 +246,7 @@ def register(
     )
 
     return {
-        "message": "Registration successful. Please verify your email.",
+        "message": "Registration received. Please check your email for the next step.",
         "user_id": user_id
     }
 
@@ -262,9 +264,21 @@ class LoginRequest(BaseModel):
 # cannot lock the owner out; the account-wide limit slows guessing from many addresses.
 FAILED_PER_ADDRESS = parse_limit("20/hour")
 FAILED_PER_ACCOUNT = parse_limit("200/hour")
+# Recovery from an account-wide lockout: completing an emailed password reset lets that
+# address sign in once past the account-wide limit. The per-address limits still apply.
+RECOVERY_WINDOW = parse_limit("1/15 minutes")
 
 
-@app.post("/login")
+def login_keys(username, request):
+    account, address = username.lower(), get_remote_address(request)
+    return (
+        (FAILED_PER_ADDRESS, "login-address", account, address),
+        (FAILED_PER_ACCOUNT, "login-account", account),
+        (RECOVERY_WINDOW, "login-recovery", account, address)
+    )
+
+
+@app.post("/login", responses={429: {"description": "Too many attempts. Completing a password reset restores access."}})
 @limiter.limit("5/minute")
 def login(
     request: Request,
@@ -272,15 +286,16 @@ def login(
     data: LoginRequest
 ):
 
-    account = data.username.lower()
-    failure_limits = (
-        (FAILED_PER_ADDRESS, "login-address", account, get_remote_address(request)),
-        (FAILED_PER_ACCOUNT, "login-account", account)
-    )
+    per_address, per_account, recovery = login_keys(data.username, request)
+    recovering = not limiter.limiter.test(*recovery)
 
-    for failure_limit in failure_limits:
+    # The same answer is given whether or not the username exists.
+    for failure_limit in (per_address,) if recovering else (per_address, per_account):
         if not limiter.limiter.test(*failure_limit):
-            return too_many_requests(*failure_limit)
+            return too_many_requests(
+                *failure_limit,
+                detail="Too many failed logins. Try again later, or reset your password to regain access."
+            )
 
     session = authenticate_session(
         data.username,
@@ -288,12 +303,15 @@ def login(
     )
 
     if session is None:
-        for failure_limit in failure_limits:
+        for failure_limit in (per_address, per_account):
             limiter.limiter.hit(*failure_limit)
         raise HTTPException(
             status_code=401,
             detail="Invalid username or password"
         )
+
+    if recovering:
+        limiter.limiter.clear(*recovery)
 
     user_id, token = session
 
@@ -348,7 +366,12 @@ def get_verified_user(
 
 
 # Provider calls can take minutes. Limiting them keeps worker threads free for everything else.
-AI_SLOTS = threading.BoundedSemaphore(int(os.getenv("AI_MAX_CONCURRENCY", "20")))
+AI_SLOTS = AISlots(settings.ai_max_concurrency, per_user=2)
+
+AI_RESPONSES = {
+    429: {"description": "Rate limit reached, or this user already has two AI requests running"},
+    503: {"description": "All AI slots are in use, or a service is unavailable"}
+}
 
 
 def get_ai_user(
@@ -357,7 +380,16 @@ def get_ai_user(
 
     slots = AI_SLOTS
 
-    if not slots.acquire(blocking=False):
+    limit_reached = slots.acquire(user_id)
+
+    if limit_reached == "user":
+        raise HTTPException(
+            status_code=429,
+            detail="You already have two AI requests running. Please wait for one to finish.",
+            headers={"Retry-After": "10"}
+        )
+
+    if limit_reached:
         raise HTTPException(
             status_code=503,
             detail="The service is busy. Please try again shortly.",
@@ -367,7 +399,7 @@ def get_ai_user(
     try:
         yield user_id
     finally:
-        slots.release()
+        slots.release(user_id)
 
 
 @app.get("/me")
@@ -487,7 +519,7 @@ def conversation_details(
 # 1. LINKEDIN PROFILE ANALYSIS
 # --------------------------------------------------
 
-@app.post("/profile/analyze")
+@app.post("/profile/analyze", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("3/hour", key_func=get_user_rate_limit_key)
 def analyze_profile(
@@ -515,7 +547,7 @@ class JobFitRequest(BaseModel):
     job_description: Message
 
 
-@app.post("/job-fit")
+@app.post("/job-fit", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("10/hour", key_func=get_user_rate_limit_key)
 def job_fit(
@@ -539,7 +571,7 @@ def job_fit(
 # 3. CAREER ROADMAP GENERATOR
 # --------------------------------------------------
 
-@app.post("/career-roadmap")
+@app.post("/career-roadmap", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 def career_roadmap(
@@ -561,7 +593,7 @@ def career_roadmap(
 # 4. INTERNSHIP SEARCH
 # --------------------------------------------------
 
-@app.post("/internships/search")
+@app.post("/internships/search", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 def internships(
@@ -592,7 +624,7 @@ class LinkedInPostRequest(BaseModel):
     post_type: Name
 
 
-@app.post("/linkedin/post")
+@app.post("/linkedin/post", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("10/hour", key_func=get_user_rate_limit_key)
 def linkedin_post(
@@ -617,7 +649,7 @@ def linkedin_post(
 # 6. CAREER DISCOVERY
 # --------------------------------------------------
 
-@app.post("/career-discovery")
+@app.post("/career-discovery", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("5/hour", key_func=get_user_rate_limit_key)
 def career_discovery(
@@ -643,7 +675,7 @@ class FollowUpRequest(BaseModel):
     message: Message
 
 
-@app.post("/conversations/{conversation_id}/messages")
+@app.post("/conversations/{conversation_id}/messages", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("10/minute", key_func=get_user_rate_limit_key)
 def followup(
@@ -696,7 +728,7 @@ def events(
     return {"events": result}
 
 
-@app.post("/events/suggest")
+@app.post("/events/suggest", responses=AI_RESPONSES)
 @limiter.shared_limit("50/day", scope="ai_daily", key_func=get_user_rate_limit_key)
 @limiter.limit("10/minute", key_func=get_user_rate_limit_key)
 def suggest_event(
@@ -873,17 +905,24 @@ def reset_user_password(
     data: ResetPasswordRequest
 ):
 
-    success = reset_password(
+    username = reset_password(
         data.token,
         data.new_password
     )
 
-    if not success:
+    if username is None:
         raise HTTPException(
             status_code=400,
             detail="Invalid or expired password reset token"
         )
 
+    # The emailed link proves ownership, so let this address back in after a lockout.
+    per_address, _, recovery = login_keys(username, request)
+    limiter.limiter.clear(*per_address)
+    limiter.limiter.clear(*recovery)  # restart the window if one is already open
+    limiter.limiter.hit(*recovery)
+
     return {
-        "message": "Password reset successful. Please log in again."
+        "message": "Password reset successful. Please log in again.",
+        "username": username
     }

@@ -21,9 +21,12 @@ def request_email_verification(user_id):
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT email, email_verified
-                FROM users
-                WHERE user_id = %s;
+                SELECT u.email, u.email_verified, EXISTS (
+                    SELECT 1 FROM users other
+                    WHERE lower(other.email) = lower(u.email) AND other.email_verified
+                )
+                FROM users u
+                WHERE u.user_id = %s;
             """, (user_id,))
 
             result = cur.fetchone()
@@ -31,7 +34,7 @@ def request_email_verification(user_id):
     if result is None:
         return False
 
-    email, email_verified = result
+    email, email_verified, already_registered = result
 
     if email_verified:
         return False
@@ -46,6 +49,19 @@ def request_email_verification(user_id):
     )
     if token is None:
         return False
+
+    if already_registered:
+        # Only the owner of the address learns this. The unused token still counts as an email sent.
+        _send_token_email(
+            token,
+            email,
+            "You already have an account",
+            "Someone, possibly you, tried to register with this email address, "
+            "but it already has a LinkedIn Career Agent account.\n\n"
+            f"Sign in or reset your password here:\n{frontend_url}\n\n"
+            "If this was not you, ignore this email. Your account has not changed."
+        )
+        return True
 
     verification_link = (
         f"{frontend_url}/verify-email?token={token}"
@@ -77,8 +93,8 @@ def request_password_reset(email):
                 SELECT user_id, email
                 FROM users
                 WHERE lower(email) = lower(%s)
-                ORDER BY (email = %s) DESC, user_id LIMIT 1;
-            """, (email, email))
+                ORDER BY email_verified DESC, user_id DESC LIMIT 1;
+            """, (email,))
 
             result = cur.fetchone()
 
