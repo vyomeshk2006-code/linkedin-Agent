@@ -1,135 +1,98 @@
 # LinkedIn Career Agent
 
-A FastAPI and PostgreSQL backend for LinkedIn profile optimization, job fit,
-career roadmaps, live internship discovery, post drafting, career discovery,
-conversation memory, and optional career events.
+An AI-powered LinkedIn career agent that analyzes your profile, identifies gaps, builds a personalized roadmap, and helps you land your target role.
 
-## Local development
+**[Try the live app →](https://linkedin-agent-07.streamlit.app)**
 
-Use Python 3.11+ and PostgreSQL. In a virtual environment:
+## What it does
 
-```sh
-pip install -r requirements.txt
-```
+This isn't a static profile scorer — it's a conversational AI agent that scrapes real LinkedIn data (profile fields and posts) and uses Claude to give specific, evidence-based feedback instead of generic advice.
 
-Copy `.env.example` to `.env` and fill in your own values. Keep all credentials
-out of Git. For a **new, empty** PostgreSQL database, install the schema:
+- **Profile Analysis** — Full section-by-section audit of your headline, about, experience, skills, projects, and posts, with a rating and specific rewrite suggestions
+- **Career Roadmap** — Personalized plan with specific certifications, projects, and a month-by-month timeline based on your actual background and target role
+- **Job Fit Scorer** — Paste any job description and get an honest fit score, gap analysis, and positioning advice based on what you've actually built
+- **Internship Finder** — Realistic assessment of which internships you're eligible for now versus which need more work
+- **Draft LinkedIn Post** — Turns a project or achievement into a well-written post
+- **Career Discovery** — A guided conversation for users who aren't sure what career path to pursue
+- **Follow-up questions** — Every feature supports a back-and-forth conversation, not just a one-shot response
+- **Persistent memory** — Remembers your profile and conversation history across the session
 
-```sh
-psql -d linkedin_agent -f database/schema.sql
-```
+## Tech stack
 
-Do not apply this baseline to an existing database. Compare its schema first, then
-apply the files in `database/migrations/` in order. Back up beforehand.
+- **Python**
+- **Claude API (Anthropic)** — powers all analysis, reasoning, and conversation
+- **Apify** — scrapes public LinkedIn profile and post data
+- **Streamlit** — web interface and deployment
+- **pytest** — 23 test cases covering URL validation, session memory, and agent functions
 
-```sh
-python -m uvicorn api:app --reload
-```
+## How it works
 
-Open http://localhost:8000/docs to use Swagger. Use the same hostname for the
-frontend and backend in development to avoid cookie issues. The intended React
-frontend and Gmail API integration are not included yet.
-
-## Architecture
-
-- `api.py`: request validation, session cookies, authorization, rate limits, CORS.
-- `agent/`: feature prompts and conversation orchestration.
-- `tools/`: Anthropic, Apify, JSearch, and existing Resend adapters.
-- `utils/`: PostgreSQL account, profile, session, conversation, and event services.
-- `database/schema.sql`: fresh database baseline.
-- `tests/`: backend regression and PostgreSQL integration tests.
-
-AI-generated exchanges are committed as pairs only after generation succeeds.
-Password reset consumes its token, updates credentials, and revokes sessions in
-one transaction. Follow-up context uses the first exchange plus the latest twenty messages.
-Explicitly confirmed events are saved separately from ordinary messages.
-
-## API notes for the frontend
-
-- Validation errors return 422 with a list in `detail`. Every other error returns a
-  string in `detail`. A 400 may add a `code`: `PROFILE_REQUIRED`, `LINKEDIN_URL_REQUIRED`,
-  `TARGET_REQUIRED`, or `COUNTRY_REQUIRED`. 429 responses, and 503 responses sent when
-  the AI features are busy, include `Retry-After`.
-- `PUT /profile` changes only the fields you send. Send `null` to clear the URL, role,
-  or market. Changing the LinkedIn URL clears the scraped profile.
-- `POST /register` gives the same 201 response whether or not the email is already
-  registered, so tell the user to check their email. A 409 means only that the username
-  is taken. If the email has a verified account, its owner gets a notice instead of a link.
-- `POST /reset-password` returns the `username`, because the owner may not know it.
-- A 429 from an AI endpoint can also mean the user already has two AI requests running.
-- `POST /verify-email` requires the user to be signed in to the account being verified.
-- `POST /profile/analyze` reuses a scrape less than 24 hours old. Add `?refresh=true`
-  after the user edits their LinkedIn profile.
-- `POST /internships/search` takes an optional two-letter `country`; without it the
-  country is inferred from the target market. Take application links from `job_listings`,
-  and treat anything in `unlisted_links` as unverified.
-- `GET /events` accepts `status` (`upcoming`, `completed`, `cancelled`, `all`) and
-  `include_past=true`. `POST /events/suggest` returns a list in `events`.
-
-## Login protection and recovery
-
-Failed logins are limited to 20 an hour per account and address, and 200 an hour per
-account overall. An attacker using about ten or more addresses can reach the second limit
-and block new logins to an account; existing sessions keep working.
-
-To recover, the owner completes an emailed password reset, then signs in from the same
-network address within 15 minutes. That permits one successful login past the
-account-wide limit. Trade-offs:
-
-- Recovery needs access to the mailbox. Nothing is remembered in the browser.
-- The exemption applies to the address, so others sharing it also skip the account-wide
-  limit for that time. They remain limited to 5 attempts a minute, and to 20 failures an
-  hour, which restart when the reset completes.
-- The account-wide count is not cleared, so other addresses stay blocked.
-- Reset requests are limited too: 3 an hour per account and per requesting address. An
-  attacker can use up the account's requests, but each one emails the owner a working
-  link, valid for 30 minutes.
-- With several workers this needs shared limiter storage.
-
-Verification emails are limited to 3 an hour per account and 10 an hour per email address,
-so nobody can flood a mailbox by registering it repeatedly. The cost is that someone who
-does so can delay a real owner's verification email by up to an hour. Unverified accounts
-are not removed automatically, and each one keeps its username.
+1. User enters their own Anthropic and Apify API keys (never stored — only used for that session)
+2. The agent scrapes the user's LinkedIn profile and recent posts
+3. Claude analyzes the real scraped data — not assumptions — to produce specific, grounded feedback
+4. Every feature after the initial profile scan reuses that same data, so scraping only happens once per session
 
 ## Testing
 
-```sh
-pip install -r requirements-dev.txt
-python -m pytest -q
+The project includes a pytest suite with 23 test cases covering URL validation, session memory, conversation history, and all five agent features. Claude and Apify calls are mocked during testing so no API credits are used.
+
+Writing the tests caught a real bug: passing None to validate_linkedin_url was throwing a TypeError instead of returning False. The function had no null check. One line fixed it, but without the test it would have crashed silently in production.
+
+Run the tests:
+pytest test_agent.py -v
+
+## Running it locally
+
+```bash
+git clone https://github.com/vyomeshk2006-code/linkedin-Agent.git
+cd linkedin-Agent
+python -m venv venv
+venv\Scripts\activate     # Windows
+pip install -r requirements.txt
 ```
 
-For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a dedicated test
-database. Tests create and remove an isolated randomly named schema, and never
-call paid provider APIs. Without that environment variable, DB tests are skipped.
+Create a `.env` file in the root with your own keys:
 
-## Deployment notes
+```
+ANTHROPIC_API_KEY=your_key_here
+APIFY_API_KEY=your_key_here
+```
 
-- Set `APP_ENV=production`. The app then refuses to start unless `CORS_ORIGINS` and
-  `FRONTEND_URL` are public HTTPS addresses and secure cookies are on. In development,
-  which is the default, it refuses to start with a frontend that is not on localhost. Prefer a same-site deployment; cross-site cookies
-  require additional configuration and may be blocked by browsers.
-- Default rate-limit storage is single-process memory. For multiple instances,
-  use a shared backend (e.g. Redis, install the Redis extra for limits) and
-  configure `RATE_LIMIT_STORAGE_URI`. Set trusted proxy configuration correctly.
-- Resend test sender only delivers to the account's permitted test recipient.
-  General delivery remains unresolved pending an email provider decision.
-  The email links currently target the future frontend.
-- External provider errors are mapped to safe HTTP errors, but live
-  integration and deployment still require verification.
-- Each user can run two AI requests at once. This limit and `AI_MAX_CONCURRENCY` apply per
-  process, so several workers multiply both.
-- Each request to an AI feature holds a worker for as long as the providers take, which
-  can be minutes. Set the proxy timeout to match, and tune `AI_MAX_CONCURRENCY`.
-- The historical `main.py` and `streamlit_app.py` are legacy demos, not supported
-  deployment entrypoints. Do not publish them or use them with real user data:
-  their local file-based session storage is not authenticated and the Streamlit
-  demo can share process-level provider keys. Their extra packages are in
-  `requirements-legacy.txt`. Deploy only the FastAPI backend.
+Run the CLI version:
+
+```bash
+python main.py
+```
+
+Or run the web version locally:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+## Why bring-your-own-API-keys?
+
+The deployed app doesn't use any developer keys — every visitor enters their own Anthropic and Apify API keys directly in the sidebar. Keys are held only in that browser session and are never stored, logged, or sent anywhere else. This keeps the tool free to run and puts usage entirely in the user's control.
+
+## Project structure
+
+```
+linkedin-agent/
+├── agent/              # Core agent logic — one file per feature
+├── tools/               # Claude API and Apify scraper connections
+├── utils/               # Memory manager and shared helper functions
+├── memory/              # Local session storage (gitignored)
+├── main.py               # CLI version
+├── streamlit_app.py      # Web app version
+└── requirements.txt
+```
 
 ## Built by
 
-Vyomesh Kumar — CS student at the University of South Florida.
+Vyomesh Kumar — CS sophomore at the University of South Florida
 
 [LinkedIn](https://www.linkedin.com/in/vyomesh-kumar-730103380/) · [GitHub](https://github.com/vyomeshk2006-code)
 
-MIT license.
+## License
+
+MIT
